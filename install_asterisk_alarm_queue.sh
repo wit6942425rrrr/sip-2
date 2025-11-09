@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ==============================================================================
-# FINALNA WERSJA SKRYPTU INSTALACYJNEGO (v4 - PANCERNA)
-# Instalator Asteriska z ostateczną, najbardziej niezawodną wersją demona kolejki.
-# Logika zwalniania zasobów została przepisana, aby zapobiec blokowaniu się Asteriska.
-# ==============================================================================
+# ============================================================================== 
+# STABILNA WERSJA SKRYPTU INSTALACYJNEGO (v5 - STABLE) 
+# Instalator Asteriska z ustabilizowaną wersją demona kolejki. 
+# Poprawki: dodano import re, lepsze zarządzanie blokadami, retry logic 
+# ============================================================================== 
 
 export DEBIAN_FRONTEND=noninteractive
 
@@ -22,24 +22,31 @@ LOCK_DIR="/var/lock/asterisk-alarm"
 STATE_DIR="/var/lib/asterisk-alarm"
 LOG_DIR="/var/log/asterisk-alarm"
 
-echo "[1/8] Instalacja/weryfikacja zależności..."
-apt-get update -y && apt-get install -y asterisk python3 coreutils jq
+echo "[1/9] Instalacja/weryfikacja zależności..."
+apt-get update -y && apt-get install -y asterisk python3 coreutils jq sudo
 
-echo "[2/8] Uruchomienie i autostart Asteriska..."
-systemctl enable --now asterisk
+echo "[2/9] Dodanie użytkownika asterisk do sudoers (bez hasła dla zarządzania)..."
+if ! grep -q "asterisk ALL=(ALL) NOPASSWD: /usr/sbin/asterisk" /etc/sudoers 2>/dev/null; then
+    echo "asterisk ALL=(ALL) NOPASSWD: /usr/sbin/asterisk" >> /etc/sudoers
+fi
 
-echo "[3/8] Tworzenie katalogów i uprawnień..."
+echo "[3/9] Uruchomienie i autostart Asteriska..."
+systemctl enable asterisk
+systemctl restart asterisk
+sleep 3
+
+echo "[4/9] Tworzenie katalogów i uprawnień..."
 mkdir -p "${LOCK_DIR}" "${STATE_DIR}" "${LOG_DIR}" /media/wav
 touch "${STATE_DIR}/queue.json"
 chown -R "${AST_USER}:${AST_GROUP}" "${LOCK_DIR}" "${STATE_DIR}" "${LOG_DIR}" /media/wav
 chmod -R 775 "${LOCK_DIR}" "${STATE_DIR}" "${LOG_DIR}"
 chmod 664 "${STATE_DIR}/queue.json"
 
-echo "[4/8] Zapis demona kolejki z OSTATECZNĄ logiką zwalniania zasobów..."
+echo "[5/9] Zapis ustabilizowanego demona kolejki..."
 cat > "${PY}" << 'PYEOF'
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-import os, sys, time, json, fcntl, threading, subprocess
+import os, sys, time, json, fcntl, threading, subprocess, re
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Optional, Tuple
@@ -56,7 +63,9 @@ ENDPOINTS = [f"navigripbx-{i}" for i in range(202, 209)]
 MAX_CALL_DURATION_SECS = 180
 STALE_LOCK_SECS = 300
 IDLE_SLEEP = 0.5
-CHANNEL_POLL_INTERVAL = 1.0 # Sprawdzaj co sekundę
+CHANNEL_POLL_INTERVAL = 2.0
+MAX_RETRY_ATTEMPTS = 3
+RETRY_DELAY = 5
 
 def log(msg: str, level: str = "INFO"):
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S %Z")
@@ -96,15 +105,21 @@ def save_queue(data: dict):
     with open(tmp_path, "w") as f: json.dump(data, f, indent=2)
     os.replace(tmp_path, QUEUE_FILE)
 
-def queue_push(phone: str, audio: str) -> str:
+def queue_push(phone: str, audio: str, retry_count: int = 0) -> str:
     lockf = _flock(QUEUE_LOCK)
     try:
         data = load_queue()
         job_id = f"{int(time.time()*1000)}-{os.getpid()}"
-        item = {"id": job_id, "phone": phone, "audio": audio, "enqueued_at": datetime.now(timezone.utc).isoformat()}
+        item = {
+            "id": job_id, 
+            "phone": phone, 
+            "audio": audio, 
+            "enqueued_at": datetime.now(timezone.utc).isoformat(),
+            "retry_count": retry_count
+        }
         data.setdefault("queue", []).append(item)
         save_queue(data)
-        log(f"Enqueued: phone={phone} id={job_id}")
+        log(f"Enqueued: phone={{phone}} id={{job_id}} retry={{retry_count}}")
         return job_id
     finally:
         fcntl.flock(lockf, fcntl.LOCK_UN)
@@ -123,7 +138,7 @@ def queue_pop() -> Optional[dict]:
         lockf.close()
 
 def get_lock_file(ep: str) -> Path:
-    return LOCK_DIR / f"{ep}.lock"
+    return LOCK_DIR / f"{{ep}}.lock"
 
 def is_endpoint_free(ep: str) -> bool:
     lf = get_lock_file(ep)
@@ -131,133 +146,172 @@ def is_endpoint_free(ep: str) -> bool:
     try:
         info = json.loads(lf.read_text())
         if (time.time() - float(info.get("timestamp", 0))) > STALE_LOCK_SECS:
-            log(f"Stale lock for EP {ep} found, removing.", "WARN")
+            log(f"Stale lock for EP {{ep}} found, removing.", "WARN")
             release_lock(ep)
             return True
         return False
     except Exception:
-        log(f"Corrupt lock file for EP {ep}, removing.", "WARN")
+        log(f"Corrupt lock file for EP {{ep}}, removing.", "WARN")
         release_lock(ep)
         return True
 
 def acquire_lock(ep: str, job: dict, uniqueid: str):
     lf = get_lock_file(ep)
-    data = {"endpoint": ep, "job_id": job.get("id"), "phone": job.get("phone"), "timestamp": time.time(), "uniqueid": uniqueid}
+    data = {
+        "endpoint": ep, 
+        "job_id": job.get("id"), 
+        "phone": job.get("phone"), 
+        "timestamp": time.time(), 
+        "uniqueid": uniqueid
+    }
     lf.write_text(json.dumps(data, indent=2))
-    log(f"LOCK ACQUIRED: EP {ep} for phone {job.get('phone')} with UniqueID {uniqueid}", "INFO")
+    log(f"LOCK ACQUIRED: EP {{ep}} for phone {{job.get('phone')}} with UniqueID {{uniqueid}}", "INFO")
 
 def release_lock(ep: str):
     lf = get_lock_file(ep)
-    if lf.exists(): lf.unlink()
-    log(f"LOCK RELEASED: EP {ep}", "INFO")
+    if lf.exists(): 
+        try:
+            lf.unlink()
+            log(f"LOCK RELEASED: EP {{ep}}", "INFO")
+        except Exception as e:
+            log(f"Failed to release lock for {{ep}}: {{e}}", "ERROR")
 
-def ast_cli(cmd: str, timeout: int = 3) -> Tuple[int, str, str]:
+def ast_cli(cmd: str, timeout: int = 5) -> Tuple[int, str, str]:
     try:
         p = subprocess.run([AST_BIN, "-rx", cmd], capture_output=True, text=True, timeout=timeout)
         return p.returncode, p.stdout.strip(), p.stderr.strip()
     except Exception as e: return -1, "", str(e)
 
+def check_asterisk_running() -> bool:
+    rc, out, err = ast_cli("core show version", timeout=3)
+    return rc == 0 and "Asterisk" in out
+
 def originate_call(phone: str, trunk: str) -> Optional[str]:
-    # Używamy zmiennej 'Async=true', aby komenda zwróciła wynik natychmiast
-    # a połączenie było tworzone w tle.
-    cmd = (f'channel originate PJSIP/{trunk}/{phone} extension {phone}@outgoing-calls '
-           f'cid_num={phone} variable TRUNK={trunk} Async=true')
-    log(f"ORIGINATE ASYNC: {cmd}", "INFO")
-    rc, out, err = ast_cli(cmd)
-    if rc != 0:
-        log(f"Originate FAILED for Trunk {trunk}: rc={rc} out='{out}' err='{err}'", "ERROR")
+    if not check_asterisk_running():
+        log("Asterisk is not responding!", "ERROR")
         return None
-    # Próbujemy wyciągnąć UniqueID z odpowiedzi, jeśli się uda
-    # Odpowiedź ma format 'Successfully 'originated' call with unique ID 1625244583.5'
-    match = re.search(r"unique ID ([\d\.]+)", out, re.IGNORECASE)
+    
+    cmd = f'channel originate PJSIP/{{trunk}}/{{phone}} extension {{phone}}@outgoing-calls variable TRUNK={{trunk}} async=yes'
+    log(f"ORIGINATE: {{cmd}}", "INFO")
+    rc, out, err = ast_cli(cmd, timeout=10)
+    
+    if rc != 0:
+        log(f"Originate FAILED for Trunk {{trunk}}: rc={{rc}} out='{{out}}' err='{{err}}'", "ERROR")
+        return None
+    
+    match = re.search(r"unique\s*ID\s*([\d\.]+)", out, re.IGNORECASE)
     if match:
         uniqueid = match.group(1)
-        log(f"Originate SUCCESS, got UniqueID: {uniqueid}", "INFO")
+        log(f"Originate SUCCESS, got UniqueID: {{uniqueid}}", "INFO")
         return uniqueid
-    log(f"Originate command sent, but couldn't parse UniqueID from response: {out}", "WARN")
-    return "unknown" # Zwracamy cokolwiek, aby blokada mogła być założona
+    
+    log(f"Originate sent but no UniqueID parsed from: {{out}}", "WARN")
+    return "unknown"
 
 def is_call_active(uniqueid: str) -> bool:
-    """Sprawdza, czy połączenie o danym UniqueID jest aktywne."""
     if not uniqueid or uniqueid == "unknown":
-        return False # Nie możemy śledzić, więc zakładamy, że nie jest aktywne
-    rc, out, err = ast_cli(f'core show channel {uniqueid}')
-    # Jeśli kanał istnieje, komenda zwróci kod 0 i niepusty output.
-    # Jeśli nie istnieje, zwróci kod 1 i "No such channel".
-    return rc == 0 and "No such channel" not in out
+        return False
+    rc, out, err = ast_cli(f'core show channel {{uniqueid}}', timeout=3)
+    is_active = rc == 0 and "No such channel" not in out
+    return is_active
 
 def worker(ep: str):
-    threading.current_thread().name = f"worker-{ep.split('-')[-1]}"
-    log(f"Worker started for EP {ep}")
+    threading.current_thread().name = f"worker-{{ep.split('-')[-1]}}"
+    log(f"Worker started for EP {{ep}}")
+    
     while True:
         try:
             if not is_endpoint_free(ep):
                 time.sleep(IDLE_SLEEP)
                 continue
+            
             job = queue_pop()
             if not job:
                 time.sleep(IDLE_SLEEP)
                 continue
             
-            log(f"EP {ep} picked up job {job['id']} for phone {job['phone']}", "INFO")
+            retry_count = job.get("retry_count", 0)
+            log(f"EP {{ep}} picked up job {{job['id']}} for phone {{job['phone']}} (attempt {{retry_count + 1}})", "INFO")
             
             uniqueid = originate_call(job["phone"], ep)
             
             if not uniqueid:
-                log(f"Originate failed, re-queuing job {job['id']}.", "WARN")
-                queue_push(job["phone"], job["audio"])
+                if retry_count < MAX_RETRY_ATTEMPTS:
+                    log(f"Originate failed, re-queuing job {{job['id']}} (retry {{retry_count + 1}}/{{MAX_RETRY_ATTEMPTS}}).", "WARN")
+                    time.sleep(RETRY_DELAY)
+                    queue_push(job["phone"], job["audio"], retry_count + 1)
+                else:
+                    log(f"Job {{job['id']}} failed after {{MAX_RETRY_ATTEMPTS}} attempts. Dropping.", "ERROR")
                 continue
 
             acquire_lock(ep, job, uniqueid)
             start_time = time.monotonic()
             
             try:
-                # Jeśli nie znamy UniqueID, czekamy tylko krótko
                 if uniqueid == "unknown":
-                    time.sleep(15)
-                    log("Cannot track call by UniqueID. Releasing lock after 15s.", "WARN")
+                    time.sleep(20)
+                    log("Cannot track call by UniqueID. Releasing lock after 20s.", "WARN")
                 else:
                     while (time.monotonic() - start_time) < MAX_CALL_DURATION_SECS:
                         time.sleep(CHANNEL_POLL_INTERVAL)
                         if not is_call_active(uniqueid):
-                            log(f"Call {uniqueid} is no longer active. Releasing lock.", "INFO")
+                            elapsed = time.monotonic() - start_time
+                            log(f"Call {{uniqueid}} ended after {{elapsed:.1f}}s. Releasing lock.", "INFO")
                             break
                     else:
-                        log(f"Call on EP {ep} (ID: {uniqueid}) timed out after {MAX_CALL_DURATION_SECS}s.", "WARN")
+                        log(f"Call on EP {{ep}} (ID: {{uniqueid}}) timed out after {{MAX_CALL_DURATION_SECS}}s.", "WARN")
             finally:
                 release_lock(ep)
-                log(f"EP {ep} job cycle completed for {job.get('id')}", "INFO")
+                log(f"EP {{ep}} job cycle completed for {{job.get('id')}}", "INFO")
 
         except Exception as e:
-            log(f"Worker {ep} caught exception: {e!r}", "ERROR")
+            log(f"Worker {{ep}} caught exception: {{e!r}}", "ERROR")
             if 'ep' in locals(): release_lock(ep)
             time.sleep(5)
 
 def cmd_status():
     ensure_dirs_and_owner()
     data = load_queue()
-    status = {"queue_size": len(data.get("queue", [])), "queue": data.get("queue", []), "endpoints": {}}
+    status = {
+        "queue_size": len(data.get("queue", [])), 
+        "queue": data.get("queue", []), 
+        "endpoints": {},
+        "asterisk_running": check_asterisk_running()
+    }
     for ep in ENDPOINTS:
         lf = get_lock_file(ep)
-        status["endpoints"][ep] = {"status": "BUSY", "data": json.loads(lf.read_text())} if lf.exists() else {"status": "FREE"}
+        if lf.exists():
+            try:
+                status["endpoints"][ep] = {"status": "BUSY", "data": json.loads(lf.read_text())}
+            except:
+                status["endpoints"][ep] = {"status": "ERROR", "data": None}
+        else:
+            status["endpoints"][ep] = {"status": "FREE"}
     print(json.dumps(status, indent=2))
 
 def main():
-    if len(sys.argv) < 2: sys.exit(f"Usage: {sys.argv[0]} [enqueue|status|daemon]")
+    if len(sys.argv) < 2: sys.exit(f"Usage: {{sys.argv[0]}} [enqueue|status|daemon]")
     
     cmd = sys.argv[1]
     if cmd != "daemon": ensure_dirs_and_owner()
 
     if cmd == "enqueue":
-        if len(sys.argv) < 4: sys.exit(f"Usage: {cmd} <phone> <audio_file>")
+        if len(sys.argv) < 4: sys.exit(f"Usage: {{cmd}} <phone> <audio_file>")
         job_id = queue_push(sys.argv[2], sys.argv[3])
         print(job_id)
     elif cmd == "status": cmd_status()
     elif cmd == "daemon":
         ensure_dirs_and_owner()
-        log("Alarm Queue Daemon starting (v4 - robust)...")
+        log("Alarm Queue Daemon starting (v5 - stable)...")
+        if not check_asterisk_running():
+            log("ERROR: Asterisk is not running! Waiting 10s and retrying...", "ERROR")
+            time.sleep(10)
+            if not check_asterisk_running():
+                log("FATAL: Asterisk still not responding. Exiting.", "ERROR")
+                sys.exit(1)
         threads = [threading.Thread(target=worker, args=(ep,), daemon=True) for ep in ENDPOINTS]
         for t in threads: t.start()
+        log(f"Started {{len(threads)}} worker threads.")
         for t in threads: t.join()
     else: sys.exit("Unknown command")
 
@@ -268,19 +322,22 @@ PYEOF
 chmod +x "${PY}"
 chown "${AST_USER}:${AST_GROUP}" "${PY}"
 
-echo "[5/8] Jednostka systemd dla demona kolejki..."
+echo "[6/9] Jednostka systemd dla demona kolejki..."
 cat > "${SERVICE}" << EOF
 [Unit]
-Description=Asterisk Alarm Queue Daemon (v4-robust)
+Description=Asterisk Alarm Queue Daemon (v5-stable)
 After=network-online.target asterisk.service
-Wants=network-online.target asterisk.service
+Wants=network-online.target
+Requires=asterisk.service
 [Service]
 Type=simple
 User=${AST_USER}
 Group=${AST_GROUP}
 ExecStart=/usr/bin/python3 ${PY} daemon
 Restart=always
-RestartSec=5
+RestartSec=10
+StartLimitInterval=300
+StartLimitBurst=5
 Environment=PYTHONUNBUFFERED=1
 ReadWritePaths=${LOCK_DIR} ${STATE_DIR} ${LOG_DIR}
 StandardOutput=journal
@@ -289,38 +346,55 @@ StandardError=journal
 WantedBy=multi-user.target
 EOF
 
-echo "[6/8] Weryfikacja kluczowych plików konfiguracyjnych Asteriska..."
-# Te pliki powinny już być poprawne, ale ten skrypt upewni się, że tak jest.
-# Nie ma potrzeby ich nadpisywać, jeśli już istnieją i są poprawne.
-# Ta część jest uproszczona w stosunku do poprzedniej wersji.
-if ! grep -q "outgoing-calls" /etc/asterisk/extensions.conf; then
-    echo "UWAGA: Poprawiam dialplan w extensions.conf..."
-    # Wstawiamy uproszczoną, ale bezpieczną wersję
+echo "[7/9] Weryfikacja konfiguracji Asteriska..."
+if ! grep -q "outgoing-calls" /etc/asterisk/extensions.conf 2>/dev/null; then
+    echo "Tworzenie dialplanu w extensions.conf..."
     cat > /etc/asterisk/extensions.conf << 'EOF'
 [globals]
+
 [outgoing-calls]
 exten => _+X.,1,NoOp(== ALARM na ${EXTEN} przez ${TRUNK} ==)
- same => n,Dial(PJSIP/${EXTEN}@${TRUNK},60)
+ same => n,Set(TIMEOUT(absolute)=180)
+ same => n,Dial(PJSIP/${EXTEN}@${TRUNK},60,g)
  same => n,Hangup()
+
 [from-external]
 exten => _X.,1,NoOp(== Połączenie przychodzące od ${CALLERID(all)} ==)
  same => n,Hangup()
 EOF
 fi
 
-echo "[7/8] Przeładowanie i restart usług..."
-systemctl daemon-reload
-# Restartujemy obie usługi, aby upewnić się, że wszystko jest świeże
-systemctl restart asterisk
-systemctl restart traccar-bridge.service
-systemctl enable --now alarm-queue.service
-echo "Oczekiwanie 5 sekund..."
-sleep 5
+if [ ! -f /etc/asterisk/pjsip.conf ]; then
+    echo "UWAGA: Brak pliku /etc/asterisk/pjsip.conf - utworzę podstawowy szablon."
+    cat > /etc/asterisk/pjsip.conf << 'EOF'
+[transport-udp]
+type=transport
+protocol=udp
+bind=0.0.0.0
+EOF
+fi
 
-echo "[8/8] Podsumowanie:"
+echo "[8/9] Przeładowanie i restart usług..."
+systemctl daemon-reload
+systemctl restart asterisk
+sleep 3
+systemctl enable alarm-queue.service
+systemctl restart alarm-queue.service
+sleep 2
+
+echo "[9/9] Podsumowanie:"
+echo "-----------------------------------------------------"
+echo "Status Asteriska:"
+systemctl status asterisk --no-pager -l || echo "Błąd sprawdzania statusu Asteriska"
+echo "-----------------------------------------------------"
+echo "Status demona kolejki:"
+systemctl status alarm-queue.service --no-pager -l || echo "Błąd sprawdzania statusu demona"
 echo "-----------------------------------------------------"
 echo "Status rejestracji PJSIP:"
-asterisk -rx "pjsip show registrations" || echo "Błąd przy sprawdzaniu rejestracji."
+asterisk -rx "pjsip show registrations" 2>&1 || echo "Błąd przy sprawdzaniu rejestracji."
 echo "-----------------------------------------------------"
-echo "Gotowe. Demon kolejki został zaktualizowany do najbardziej stabilnej wersji."
-echo "System powinien teraz działać niezawodnie."
+echo ""
+echo "✓ Instalacja zakończona!"
+echo "✓ Demon kolejki: systemctl status alarm-queue"
+echo "✓ Logi: tail -f /var/log/asterisk-alarm/asterisk-alarm-queue.log"
+echo "✓ Status kolejki: sudo -u asterisk /usr/local/bin/alarm-queue-manager.py status"
